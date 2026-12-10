@@ -5,13 +5,14 @@ param(
   [switch]$Test,              # 只輸出解析結果，不開視窗
   [string]$Snapshot,          # 除錯：把主視窗畫面存成 PNG 後結束
   [string]$SnapshotSettings,  # 除錯：把設定視窗畫面存成 PNG 後結束
-  [string]$SnapshotCalibrate  # 除錯：把校正視窗畫面存成 PNG 後結束
+  [string]$SnapshotCalibrate, # 除錯：把校正視窗畫面存成 PNG 後結束
+  [string]$SnapshotMemo       # 除錯：把對話標籤畫面存成 PNG 後結束
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, Microsoft.VisualBasic
 
-$Debugging = $Test -or $Snapshot -or $SnapshotSettings -or $SnapshotCalibrate
+$Debugging = $Test -or $Snapshot -or $SnapshotSettings -or $SnapshotCalibrate -or $SnapshotMemo
 $mutex = New-Object System.Threading.Mutex($false, 'Local\ClaudeNexusWidget')
 if (-not $Debugging -and -not $mutex.WaitOne(0)) { exit }
 
@@ -61,6 +62,7 @@ $Config = [ordered]@{
   mode                 = 'full'     # full / compact / mini
   left                 = -1
   top                  = -1
+  memoShow             = $true      # 螢幕邊緣的對話標籤 / 備忘錄
 }
 
 # JSON 裡的時間可能是 UTC（/Date(...)/ 或 ISO 字串）；DateTime 比較不看時區，一律轉成本地時間
@@ -197,6 +199,19 @@ function Parse-Line([string]$line) {
   $s = $Sessions[$sid]
   if (-not $s.Cwd) { $m = $rx.Cwd.Match($line); if ($m.Success) { $s.Cwd = Unescape-Json $m.Groups[1].Value } }
   if ($line.Contains('"type":"custom-title"')) { $m = $rx.Title.Match($line); if ($m.Success) { $s.Title = Unescape-Json $m.Groups[1].Value } }
+  # 使用者親自輸入的訊息：給對話標籤顯示「最後問了什麼」
+  if ($line.Contains('"origin":{"kind":"human"}') -and $line.Contains('"type":"user"')) {
+    try {
+      $j = $line | ConvertFrom-Json
+      $text = if ($j.message.content -is [string]) { $j.message.content }
+              else { (@($j.message.content) | Where-Object { $_.type -eq 'text' -and -not ([string]$_.text).StartsWith('<') } | ForEach-Object { $_.text }) -join ' ' }
+      $text = (($text -replace '(?s)<(system-reminder|pasted_content)[^>]*>.*?</\1[^>]*>', ' ') -replace '\s+', ' ').Trim()
+      if ($text) {
+        $s.Prompt = $text.Substring(0, [math]::Min(160, $text.Length))
+        $s.PromptTs = [DateTimeOffset]::Parse([string]$j.timestamp, [Globalization.CultureInfo]::InvariantCulture).ToUnixTimeMilliseconds()
+      }
+    } catch {}
+  }
 
   if ($line.Contains('"tool_use_id"')) {
     foreach ($m in $rx.ToolRes.Matches($line)) {
@@ -1598,7 +1613,260 @@ function Add-Item($menu, [string]$text, [scriptblock]$action) {
   $m = New-Object Windows.Controls.MenuItem
   $m.Header = $text; $m.Add_Click($action); [void]$menu.Items.Add($m); $m
 }
+# ================================================================ 對話標籤 / 備忘錄（貼在螢幕左右邊緣）
+$MemoPath = Join-Path $AppDir 'memos.json'
+$Memo = @{ tags = @{}; notes = @(); side = 'right'; x = -1; y = 160; collapsed = $false }
+if (Test-Path $MemoPath) {
+  try {
+    $j = Get-Content $MemoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($p in $j.tags.PSObject.Properties) {
+      $v = $p.Value
+      $Memo.tags[$p.Name] = @{ title = [string]$v.title; cwd = [string]$v.cwd; prompt = [string]$v.prompt; note = [string]$v.note; used = [long]$v.used; closed = [long]$v.closed }
+    }
+    $Memo.notes = @($j.notes | Where-Object { $_ } | ForEach-Object { @{ id = [string]$_.id; text = [string]$_.text; created = [long]$_.created } })
+    foreach ($k in 'side', 'x', 'y', 'collapsed') { if ($null -ne $j.$k) { $Memo[$k] = $j.$k } }
+  } catch {
+    # 檔案壞掉時先留一份，避免備忘被空白內容蓋掉
+    if (-not $Debugging) { Copy-Item $MemoPath ($MemoPath + '.bad') -Force }
+  }
+}
+function Save-Memo {
+  if ($Debugging) { return }
+  if (-not (Test-Path $AppDir)) { New-Item -ItemType Directory $AppDir | Out-Null }
+  ($Memo | ConvertTo-Json -Depth 5) | Set-Content $MemoPath -Encoding UTF8
+}
+
+[xml]$mx = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Claude Nexus 備忘" Width="244" SizeToContent="Height" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ShowActivated="False" ResizeMode="NoResize"
+        FontFamily="Microsoft JhengHei UI" TextOptions.TextFormattingMode="Display">
+  <StackPanel x:Name="Root">
+    <Border x:Name="Head" HorizontalAlignment="Right" BorderThickness="1.5" BorderBrush="#C8AA6E" Background="#F5091428" Padding="9,4" Cursor="SizeAll">
+      <StackPanel Orientation="Horizontal">
+        <TextBlock Text="◆" Foreground="#0AC8B9" FontSize="10" VerticalAlignment="Center"/>
+        <TextBlock x:Name="HeadText" Foreground="#F0E6D2" FontSize="11.5" FontWeight="Bold" Margin="6,0,8,0" VerticalAlignment="Center"/>
+        <TextBlock x:Name="BtnAdd" Text="＋" Foreground="#C8AA6E" FontSize="13" FontWeight="Bold" Padding="4,0" Cursor="Hand" ToolTip="新增備忘事項"/>
+        <TextBlock x:Name="BtnFold" Foreground="#C8AA6E" FontSize="11" Padding="4,0" Cursor="Hand" VerticalAlignment="Center" ToolTip="收合 / 展開"/>
+      </StackPanel>
+    </Border>
+    <Border x:Name="InputBox" Visibility="Collapsed" BorderThickness="1" BorderBrush="#0AC8B9" Background="#F5010A13" Margin="0,3,0,0" Padding="8,5">
+      <StackPanel>
+        <TextBlock x:Name="InputHint" Foreground="#5B5A56" FontSize="10" TextTrimming="CharacterEllipsis"/>
+        <TextBox x:Name="Input" Background="Transparent" BorderThickness="0" Foreground="#F0E6D2" CaretBrush="#0AC8B9" FontSize="12" TextWrapping="Wrap" MaxLength="200" Margin="0,2,0,0"/>
+      </StackPanel>
+    </Border>
+    <ScrollViewer x:Name="Scroll" VerticalScrollBarVisibility="Auto" MaxHeight="640">
+      <StackPanel x:Name="List"/>
+    </ScrollViewer>
+  </StackPanel>
+</Window>
+'@
+$memoWin, $mu = Load-Xaml $mx
+$script:MemoOpen = @{}      # 展開中的標籤
+$script:MemoEdit = $null    # 輸入框正在編輯的對象
+$script:MemoSig = ''
+
+function Fmt-Ago([long]$ms) {
+  $t = [DateTimeOffset]::FromUnixTimeMilliseconds($ms).LocalDateTime
+  $d = (Get-Date) - $t
+  if ($d.TotalMinutes -lt 1) { '剛剛' } elseif ($d.TotalMinutes -lt 60) { '{0} 分鐘前' -f [int][math]::Floor($d.TotalMinutes) }
+  elseif ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('M/d HH:mm') }
+}
+
+# 把有使用到的對話記到標籤清單；回傳 sessionId -> 目前狀態
+function Update-MemoTags {
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $recent = $now - 24 * 3600 * 1000
+  $status = @{}; $names = @{}; $used = @{}; $changed = $false
+  foreach ($sid in @($Sessions.Keys)) { if ($Sessions[$sid].PromptTs -gt $recent) { $used[$sid] = [long]$Sessions[$sid].PromptTs } }
+  foreach ($l in (Get-LiveSessions)) {
+    $status[$l.Sid] = $l.Status; $names[$l.Sid] = $l.Name
+    if ($l.Status -eq 'busy' -or $l.Status -eq 'waiting') {
+      $since = ([DateTimeOffset]$l.Since).ToUnixTimeMilliseconds()
+      if (-not $used[$l.Sid] -or $since -gt $used[$l.Sid]) { $used[$l.Sid] = $since }
+    }
+  }
+  foreach ($sid in @($used.Keys) + @($Memo.tags.Keys) | Select-Object -Unique) {
+    $tag = $Memo.tags[$sid]
+    if (-not $tag) { $tag = @{ title = ''; cwd = ''; prompt = ''; note = ''; used = [long]0; closed = [long]0 }; $Memo.tags[$sid] = $tag; $changed = $true }
+    if ($used[$sid] -gt $tag.used) { $tag.used = $used[$sid]; $changed = $true }
+    $meta = $Sessions[$sid]
+    $title = if ($names[$sid]) { $names[$sid] } elseif ($meta.Title) { $meta.Title } elseif ($tag.title) { $tag.title } else { Get-Title $sid '' }
+    if ($title -ne $tag.title) { $tag.title = $title; $changed = $true }
+    if ($meta.Cwd -and $meta.Cwd -ne $tag.cwd) { $tag.cwd = $meta.Cwd; $changed = $true }
+    if ($meta.Prompt -and $meta.Prompt -ne $tag.prompt) { $tag.prompt = $meta.Prompt; $changed = $true }
+  }
+  if ($changed) { Save-Memo }
+  return $status
+}
+
+function New-Text([string]$text, [string]$color, [double]$size) {
+  $t = New-Object Windows.Controls.TextBlock
+  $t.Text = $text; $t.Foreground = New-Brush $color; $t.FontSize = $size; $t.TextTrimming = 'CharacterEllipsis'
+  $t
+}
+
+# 單一標籤：左側色條、標題、右上角 ×
+function New-MemoCard([string]$id, [string]$accent, [string]$title, [string]$sub, [string[]]$more) {
+  $card = New-Object Windows.Controls.Border
+  $card.Background = New-Brush '#F2091428'; $card.BorderBrush = New-Brush '#785A28'
+  $card.BorderThickness = '1'; $card.Margin = '0,3,0,0'; $card.Tag = $id; $card.Cursor = 'Hand'
+  $dock = New-Object Windows.Controls.DockPanel
+  $bar = New-Object Windows.Shapes.Rectangle
+  $bar.Width = 4; $bar.Fill = New-Brush $accent
+  [Windows.Controls.DockPanel]::SetDock($bar, 'Left'); [void]$dock.Children.Add($bar)
+  $x = New-Text '×' '#A09B8C' 15
+  $x.Padding = '7,1,7,3'; $x.VerticalAlignment = 'Top'; $x.Tag = $id; $x.ToolTip = '關掉這個標籤'
+  $x.Background = [Windows.Media.Brushes]::Transparent
+  $x.Add_MouseLeftButtonUp({ param($sd, $e) $e.Handled = $true; Close-Memo $sd.Tag })
+  [Windows.Controls.DockPanel]::SetDock($x, 'Right'); [void]$dock.Children.Add($x)
+  $body = New-Object Windows.Controls.StackPanel
+  $body.Margin = '8,5,0,6'
+  $h = New-Text $title '#F0E6D2' 12; $h.FontWeight = 'Bold'
+  [void]$body.Children.Add($h)
+  if ($sub) { [void]$body.Children.Add((New-Text $sub $accent 10)) }
+  foreach ($line in $more) {
+    if (-not $line) { continue }
+    $t = New-Text $line '#A09B8C' 10.5
+    $t.TextWrapping = 'Wrap'; $t.Margin = '0,3,0,0'
+    [void]$body.Children.Add($t)
+  }
+  [void]$dock.Children.Add($body)
+  $card.Child = $dock
+  $card.Add_MouseLeftButtonUp({
+    param($sd)
+    $k = [string]$sd.Tag
+    if ($script:MemoOpen[$k]) { $script:MemoOpen.Remove($k) } else { $script:MemoOpen[$k] = $true }
+    Refresh-Memo
+  })
+  $card.Add_MouseRightButtonUp({ param($sd, $e) $e.Handled = $true; Edit-Memo $sd.Tag })
+  $card.ToolTip = if ($id.StartsWith('note:')) { '點一下展開，右鍵修改' } else { '點一下展開，右鍵加註記' }
+  $card
+}
+
+function Refresh-Memo {
+  if (-not $Config.memoShow) { return }
+  $status = Update-MemoTags
+  $rank = @{ waiting = 0; busy = 1; idle = 2; ended = 3 }
+  $cards = @()
+  foreach ($n in $Memo.notes) {
+    $k = 'note:' + $n.id
+    $open = [bool]$script:MemoOpen[$k]
+    $cards += @{ id = $k; accent = '#C8AA6E'; title = $n.text; sub = ('備忘 · ' + (Fmt-Ago $n.created)); more = @($(if ($open) { $n.text })) }
+  }
+  $tags = foreach ($sid in $Memo.tags.Keys) {
+    $t = $Memo.tags[$sid]
+    if ($t.used -le $t.closed) { continue }
+    $st = if ($status.ContainsKey($sid)) { $status[$sid] } else { 'ended' }
+    if (-not $rank.ContainsKey($st)) { $st = 'idle' }
+    @{ sid = $sid; tag = $t; st = $st; order = $rank[$st] }
+  }
+  foreach ($e in ($tags | Sort-Object @{ e = { $_.order } }, @{ e = { $_.tag.used }; Descending = $true })) {
+    $t = $e.tag
+    $label, $accent = switch ($e.st) {
+      'waiting' { '等你回覆', '#F0A030' } 'busy' { '進行中', '#0AC8B9' } 'idle' { '閒置', '#C8AA6E' } default { '已結束', '#7B7A75' }
+    }
+    $folder = if ($t.cwd) { Split-Path $t.cwd -Leaf } else { '' }
+    $sub = (@($label, (Fmt-Ago $t.used), $folder) | Where-Object { $_ }) -join ' · '
+    $more = @($(if ($t.note) { '✎ ' + $t.note }))
+    if ($script:MemoOpen[$e.sid]) { $more += $(if ($t.prompt) { '最後問：' + $t.prompt } else { '（沒有可顯示的訊息）' }) }
+    $cards += @{ id = $e.sid; accent = $accent; title = $t.title; sub = $sub; more = $more }
+  }
+
+  $waiting = @($tags | Where-Object { $_.st -eq 'waiting' }).Count
+  $mu.HeadText.Text = "備忘 $($cards.Count)" + $(if ($waiting) { " · 等你 $waiting" } else { '' })
+  $mu.BtnFold.Text = if ($Memo.collapsed) { '▼' } else { '▲' }
+  $mu.Scroll.Visibility = if ($Memo.collapsed) { 'Collapsed' } else { 'Visible' }
+
+  $sig = ($cards | ForEach-Object { "$($_.id)|$($_.title)|$($_.sub)|$($_.more -join '/')" }) -join "`n"
+  if ($sig -eq $script:MemoSig) { return }
+  $script:MemoSig = $sig
+  $mu.List.Children.Clear()
+  foreach ($c2 in $cards) { [void]$mu.List.Children.Add((New-MemoCard $c2.id $c2.accent $c2.title $c2.sub $c2.more)) }
+}
+
+function Close-Memo([string]$id) {
+  if ($id.StartsWith('note:')) { $Memo.notes = @($Memo.notes | Where-Object { ('note:' + $_.id) -ne $id }) }
+  elseif ($Memo.tags[$id]) { $Memo.tags[$id].closed = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+  if ($script:MemoEdit -eq $id) { Hide-MemoInput }
+  Save-Memo; Refresh-Memo
+}
+
+function Edit-Memo([string]$id) {
+  $script:MemoEdit = $id
+  if (-not $id) { $mu.InputHint.Text = '新增備忘（Enter 儲存，Esc 取消）'; $mu.Input.Text = '' }
+  elseif ($id.StartsWith('note:')) {
+    $mu.InputHint.Text = '修改備忘'
+    $mu.Input.Text = [string](@($Memo.notes | Where-Object { ('note:' + $_.id) -eq $id })[0].text)
+  } else { $mu.InputHint.Text = '註記：' + $Memo.tags[$id].title; $mu.Input.Text = [string]$Memo.tags[$id].note }
+  $mu.InputBox.Visibility = 'Visible'
+  [void]$memoWin.Activate()
+  [void]$mu.Input.Focus()
+  $mu.Input.CaretIndex = $mu.Input.Text.Length
+}
+function Hide-MemoInput { $script:MemoEdit = $null; $mu.InputBox.Visibility = 'Collapsed'; $mu.Input.Text = '' }
+function Commit-MemoInput {
+  $text = $mu.Input.Text.Trim()
+  $id = $script:MemoEdit
+  if (-not $id) {
+    if ($text) {
+      $Memo.notes = @($Memo.notes) + @(@{ id = [guid]::NewGuid().ToString('N'); text = $text; created = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() })
+      $Memo.collapsed = $false
+    }
+  } elseif ($id.StartsWith('note:')) {
+    foreach ($n in $Memo.notes) { if (('note:' + $n.id) -eq $id -and $text) { $n.text = $text } }
+  } elseif ($Memo.tags[$id]) { $Memo.tags[$id].note = $text }
+  Hide-MemoInput; Save-Memo; Refresh-Memo
+}
+
+# 貼齊所在螢幕的左 / 右邊緣
+function Set-MemoDock {
+  $src = [Windows.PresentationSource]::FromVisual($memoWin)
+  if (-not $src) { return }
+  $to = $src.CompositionTarget.TransformFromDevice
+  $screen = if ([double]$Memo.x -eq -1) { [Windows.Forms.Screen]::PrimaryScreen } else { [Windows.Forms.Screen]::FromPoint((New-Object Drawing.Point ([int]$Memo.x), 100)) }
+  $r = $screen.WorkingArea
+  $min = $to.Transform((New-Object Windows.Point $r.Left, $r.Top))
+  $max = $to.Transform((New-Object Windows.Point $r.Right, $r.Bottom))
+  $mu.Scroll.MaxHeight = [math]::Max(160.0, ($max.Y - $min.Y) * 0.7)
+  $memoWin.Left = if ($Memo.side -eq 'left') { $min.X } else { $max.X - $memoWin.Width }
+  $memoWin.Top = [math]::Max($min.Y, [math]::Min([double]$Memo.y, $max.Y - [math]::Max(40.0, $memoWin.ActualHeight)))
+  $mu.Head.HorizontalAlignment = if ($Memo.side -eq 'left') { 'Left' } else { 'Right' }
+}
+
+$mu.Head.Add_MouseLeftButtonDown({
+  try { $memoWin.DragMove() } catch { return }
+  $h = (New-Object Windows.Interop.WindowInteropHelper $memoWin).Handle
+  $r = [Windows.Forms.Screen]::FromHandle($h).WorkingArea
+  $m = [Windows.PresentationSource]::FromVisual($memoWin).CompositionTarget.TransformToDevice
+  $center = $m.Transform((New-Object Windows.Point ($memoWin.Left + $memoWin.Width / 2), $memoWin.Top)).X
+  $Memo.side = if ($center -lt $r.Left + $r.Width / 2) { 'left' } else { 'right' }
+  $Memo.x = $r.Left + [int]($r.Width / 2); $Memo.y = [math]::Round($memoWin.Top)
+  Set-MemoDock; Save-Memo
+})
+# 按鈕上的按下事件不能傳到標題列，否則會變成拖曳
+$mu.BtnAdd.Add_MouseLeftButtonDown({ param($sd, $e) $e.Handled = $true; Edit-Memo $null })
+$mu.BtnFold.Add_MouseLeftButtonDown({ param($sd, $e) $e.Handled = $true; $Memo.collapsed = -not $Memo.collapsed; Save-Memo; Refresh-Memo })
+$mu.Input.Add_KeyDown({
+  param($sd, $e)
+  if ($e.Key -eq 'Return') { $e.Handled = $true; Commit-MemoInput }
+  elseif ($e.Key -eq 'Escape') { $e.Handled = $true; Hide-MemoInput }
+})
+$memoWin.Add_SizeChanged({ Set-MemoDock })
+$memoWin.Add_Closing({ param($sd, $e) if (-not $script:Quitting) { $e.Cancel = $true; Set-MemoShow $false } })
+
+function Set-MemoShow([bool]$on) {
+  $Config.memoShow = $on
+  if (-not $Debugging) { Save-Config }
+  if ($on) { $script:MemoSig = ''; Refresh-Memo; $memoWin.Show(); Set-MemoDock } else { $memoWin.Hide() }
+  if ($memoMenu) { $memoMenu.IsChecked = $on }
+}
+
 $menu = New-Object Windows.Controls.ContextMenu
+$memoMenu = Add-Item $menu '對話標籤 / 備忘' { Set-MemoShow (-not $Config.memoShow) }
+$memoMenu.IsChecked = [bool]$Config.memoShow
+[void](Add-Item $menu '新增備忘事項…' { Set-MemoShow $true; $Memo.collapsed = $false; Edit-Memo $null })
 [void](Add-Item $menu '設定…' { Show-Settings })
 [void](Add-Item $menu '校正額度…（照抄官方用量頁）' { Show-Calibrate })
 $modeMenu = Add-Item $menu '顯示模式' {}
@@ -1623,13 +1891,26 @@ Apply-Mode
 # 有時其他全螢幕程式會搶走置頂，定期重新宣告
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds([math]::Max(1.0, [double]$Config.refreshSeconds))
-$timer.Add_Tick({ Refresh-UI; if (-not $win.IsActive) { $win.Topmost = $false; $win.Topmost = $true } })
+$timer.Add_Tick({
+  Refresh-UI; Refresh-Memo
+  if (-not $win.IsActive) { $win.Topmost = $false; $win.Topmost = $true }
+  if ($memoWin.IsVisible -and -not $memoWin.IsActive) { $memoWin.Topmost = $false; $memoWin.Topmost = $true }
+})
 $win.Add_ContentRendered({
   Refresh-UI; $timer.Start()
+  if ($SnapshotMemo) {
+    $Config.memoShow = $true
+    $Memo.notes = @(@{ id = 'demo'; text = '範例備忘：週五前回覆客戶'; created = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() })
+    Refresh-Memo
+    $first = @($Memo.tags.Keys)[0]; if ($first) { $script:MemoOpen[$first] = $true }
+    $memoWin.Show(); Set-MemoDock; Refresh-Memo
+    $memoWin.UpdateLayout(); Save-Png $memoWin $SnapshotMemo; $win.Close(); return
+  }
+  if ($Config.memoShow -and -not $Debugging) { Set-MemoShow $true }
   if ($Snapshot) { Save-Png $win $Snapshot; $win.Close() }
   if ($SnapshotSettings) { Show-Settings; $win.Close() }
   if ($SnapshotCalibrate) { Show-Calibrate; $win.Close() }
 })
-$win.Add_Closed({ $timer.Stop(); foreach ($t in @($script:Toasts)) { $t.Close() } })
+$win.Add_Closed({ $timer.Stop(); $script:Quitting = $true; $memoWin.Close(); foreach ($t in @($script:Toasts)) { $t.Close() } })
 
 [void]$win.ShowDialog()
